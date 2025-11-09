@@ -2,6 +2,15 @@
 
 This guide provides instructions for building, executing, and accessing the monorepo application using Docker BuildKit with ARM64 architecture support (compatible with Raspberry Pi).
 
+## Architecture Overview
+
+The application consists of three services:
+- **Backend**: FastAPI server (internal only, not exposed to host)
+- **Frontend**: Next.js application (accessible on port 3000 and via nginx)
+- **Nginx**: Reverse proxy (exposed on port 80, routes traffic to backend/frontend)
+
+All services communicate through a shared Docker network (`app-network`).
+
 ## Prerequisites
 
 - Docker installed (version 20.10+ recommended)
@@ -26,38 +35,58 @@ export COMPOSE_DOCKER_CLI_BUILD=1
 
 ### Build and Run All Services
 
-Build and start both frontend and backend services:
+Build and start all services (backend, frontend, and nginx):
 
 ```bash
-DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker-compose up -d --build
+DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose up -d --build
 ```
 
 Or if BuildKit is already enabled:
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
+
+This will start:
+- **Backend**: FastAPI server (internal, not directly accessible)
+- **Frontend**: Next.js application
+- **Nginx**: Reverse proxy
 
 ### Access the Applications
 
+**Via Nginx (Port 80) - Recommended for Production:**
+- **Frontend**: http://localhost/
+- **API Endpoints**: http://localhost/api/data
+- **Health Check**: http://localhost/health
+- **API Documentation**: Not directly accessible (backend is internal)
+
+**Direct Frontend Access (Port 3000) - For Development:**
 - **Frontend**: http://localhost:3000
-- **Backend API**: http://localhost:8000
-- **API Documentation**: http://localhost:8000/docs
+
+**Note**: Backend is not directly accessible from the host. All backend access must go through nginx on port 80.
+
+### Nginx Routing
+
+The nginx reverse proxy routes requests as follows:
+- `/api/*` → Backend container (port 8000)
+- `/health` → Backend container (port 8000)
+- `/*` (all other paths) → Frontend container (port 3000)
 
 ### View Logs
 
 ```bash
 # All services
-docker-compose logs -f
+docker compose logs -f
 
 # Specific service
-docker-compose logs -f backend
-docker-compose logs -f frontend
+docker compose logs -f backend
+docker compose logs -f frontend
+docker compose logs -f nginx
 ```
 
 ### Stop Services
 
 ```bash
-docker-compose down
+docker compose down
 ```
 
 ## Method 2: Build Individual Services
@@ -82,16 +111,20 @@ DOCKER_BUILDKIT=1 docker build \
 
 ### Run Individual Services
 
-#### Backend
+**Note**: Running services individually is not recommended as they depend on each other and the shared network. Use docker-compose for proper orchestration.
+
+#### Backend (Internal Only)
 
 ```bash
 docker run -d \
   --name raspberry-control-plane-backend \
   --platform linux/arm64 \
-  -p 8000:8000 \
+  --network raspberry-control-plane_app-network \
   --restart unless-stopped \
   raspberry-control-plane-backend:latest
 ```
+
+**Note**: Backend is not exposed to host. Access via nginx or from within Docker network.
 
 #### Frontend
 
@@ -100,9 +133,28 @@ docker run -d \
   --name raspberry-control-plane-frontend \
   --platform linux/arm64 \
   -p 3000:3000 \
-  -e NEXT_PUBLIC_API_URL=http://localhost:8000 \
+  --network raspberry-control-plane_app-network \
+  -e NODE_ENV=production \
+  -e NEXT_PUBLIC_API_URL=http://matheusbarone.com \
   --restart unless-stopped \
   raspberry-control-plane-frontend:latest
+```
+
+**Note**: Frontend requires `NEXT_PUBLIC_API_URL` to be set at build time. For individual builds, use:
+```bash
+docker build --build-arg NEXT_PUBLIC_API_URL=http://matheusbarone.com -t raspberry-control-plane-frontend:latest ./apps/frontend
+```
+
+#### Nginx
+
+```bash
+docker run -d \
+  --name raspberry-control-plane-nginx \
+  -p 80:80 \
+  --network raspberry-control-plane_app-network \
+  -v $(pwd)/nginx/nginx.conf:/etc/nginx/nginx.conf:ro \
+  --restart unless-stopped \
+  nginx:alpine
 ```
 
 ## Container Management
@@ -115,7 +167,7 @@ docker ps
 
 Or with docker-compose:
 ```bash
-docker-compose ps
+docker compose ps
 ```
 
 ### View Container Logs
@@ -126,12 +178,16 @@ docker logs raspberry-control-plane-backend
 
 # Frontend
 docker logs raspberry-control-plane-frontend
+
+# Nginx
+docker logs raspberry-control-plane-nginx
 ```
 
 Or with docker-compose:
 ```bash
-docker-compose logs -f backend
-docker-compose logs -f frontend
+docker compose logs -f backend
+docker compose logs -f frontend
+docker compose logs -f nginx
 ```
 
 ### Stop Containers
@@ -140,9 +196,10 @@ docker-compose logs -f frontend
 # Individual
 docker stop raspberry-control-plane-backend
 docker stop raspberry-control-plane-frontend
+docker stop raspberry-control-plane-nginx
 
 # All with docker-compose
-docker-compose down
+docker compose down
 ```
 
 ### Remove Containers
@@ -151,9 +208,10 @@ docker-compose down
 # Individual
 docker rm raspberry-control-plane-backend
 docker rm raspberry-control-plane-frontend
+docker rm raspberry-control-plane-nginx
 
 # All with docker-compose
-docker-compose down
+docker compose down
 ```
 
 ### Restart Containers
@@ -162,9 +220,10 @@ docker-compose down
 # Individual
 docker restart raspberry-control-plane-backend
 docker restart raspberry-control-plane-frontend
+docker restart raspberry-control-plane-nginx
 
 # All with docker-compose
-docker-compose restart
+docker compose restart
 ```
 
 ## Exec into Containers
@@ -177,7 +236,7 @@ docker exec -it raspberry-control-plane-backend sh
 
 Or with docker-compose:
 ```bash
-docker-compose exec backend sh
+docker compose exec backend sh
 ```
 
 ### Frontend Container
@@ -188,7 +247,23 @@ docker exec -it raspberry-control-plane-frontend sh
 
 Or with docker-compose:
 ```bash
-docker-compose exec frontend sh
+docker compose exec frontend sh
+```
+
+### Nginx Container
+
+```bash
+docker exec -it raspberry-control-plane-nginx sh
+```
+
+Or with docker-compose:
+```bash
+docker compose exec nginx sh
+```
+
+**Note**: To test nginx configuration:
+```bash
+docker compose exec nginx nginx -t
 ```
 
 ## Multi-Architecture Build (Optional)
@@ -247,38 +322,120 @@ DOCKER_BUILDKIT=1 docker build --progress=plain --platform linux/arm64 -t raspbe
 
 ### Port already in use
 
-If ports 3000 or 8000 are already in use, modify the port mapping in `docker-compose.yml`:
+If ports 80 or 3000 are already in use, modify the port mapping in `docker-compose.yml`:
 
 ```yaml
-ports:
-  - "3001:3000"  # Frontend on different port
-  - "8001:8000"  # Backend on different port
+# For nginx (main entry point)
+nginx:
+  ports:
+    - "8080:80"  # Use port 8080 instead of 80
+
+# For frontend (direct access)
+frontend:
+  ports:
+    - "3001:3000"  # Use port 3001 instead of 3000
+```
+
+**Note**: Backend port 8000 is not exposed to host (internal only). If you need to access backend directly for debugging, temporarily add:
+```yaml
+backend:
+  ports:
+    - "8000:8000"
 ```
 
 ### Frontend can't connect to backend
 
-If running services separately, make sure:
-1. Backend is running and accessible
-2. Frontend has correct `NEXT_PUBLIC_API_URL` environment variable
-3. CORS is properly configured in backend (already set for localhost:3000)
+**Symptoms**: CORS errors or failed API requests in browser console.
+
+**Solutions**:
+1. **Check nginx routing**: Verify nginx is running and routing `/api/*` to backend
+   ```bash
+   curl http://localhost/api/data?limit=10
+   ```
+
+2. **Check backend health**: Test backend through nginx
+   ```bash
+   curl http://localhost/health
+   ```
+
+3. **Verify environment variable**: Frontend uses `NEXT_PUBLIC_API_URL=http://matheusbarone.com`
+   - This is set at **build time** - requires rebuild to change
+   - Check built bundle: `docker compose exec frontend cat /app/.next/static/chunks/*.js | grep matheusbarone`
+
+4. **Check CORS configuration**: Backend allows:
+   - `http://matheusbarone.com`
+   - `https://matheusbarone.com`
+   - `http://localhost:3000` (for development)
+
+5. **Test internal connectivity**: From nginx container
+   ```bash
+   docker compose exec nginx wget -O- http://backend:8000/health
+   ```
 
 ### Check service health
 
 ```bash
-# Backend health
-curl http://localhost:8000/health
+# Backend health (via nginx)
+curl http://localhost/health
 
-# Backend API info
-curl http://localhost:8000/
+# Backend API info (via nginx)
+curl http://localhost/api/data?limit=10
+
+# Frontend (direct access)
+curl http://localhost:3000/
+
+# Frontend (via nginx)
+curl http://localhost/
+
+# Test nginx routing
+curl -v http://localhost/api/data?limit=10
+curl -v http://localhost/health
+curl -v http://localhost/
 ```
+
+**Note**: Backend is not directly accessible on port 8000. Use nginx on port 80 instead.
 
 ### Rebuild after code changes
 
 ```bash
 # Rebuild and restart all services
-docker-compose up -d --build
+docker compose up -d --build
 
 # Rebuild specific service
-docker-compose build backend
-docker-compose up -d backend
+docker compose build backend
+docker compose up -d backend
+
+# Rebuild frontend (required if NEXT_PUBLIC_API_URL changes)
+docker compose build frontend
+docker compose up -d frontend
+
+# Rebuild nginx (if nginx.conf changes, just restart)
+docker compose restart nginx
 ```
+
+### Verify Nginx Configuration
+
+After modifying `nginx/nginx.conf`:
+```bash
+# Test nginx config syntax
+docker compose exec nginx nginx -t
+
+# Reload nginx (no downtime)
+docker compose exec nginx nginx -s reload
+
+# Or restart nginx container
+docker compose restart nginx
+```
+
+### Production Configuration
+
+The setup is configured for production with:
+- **Domain**: `matheusbarone.com`
+- **Frontend API URL**: `http://matheusbarone.com` (baked into frontend bundle)
+- **Nginx**: Routes all traffic on port 80
+- **Backend**: Internal only, accessed via nginx
+
+**For Cloudflare Tunnel**:
+- Point tunnel to: `http://localhost:80`
+- Nginx will handle routing to backend/frontend
+- Cloudflare handles HTTPS → HTTP conversion

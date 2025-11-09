@@ -12,9 +12,15 @@ app = FastAPI(
 )
 
 # CORS middleware to allow frontend to access the API
+# Configured for both development and production environments
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://frontend:3000"],
+    allow_origins=[
+        "http://localhost:3000",  # Local development
+        "http://frontend:3000",   # Docker internal network
+        "http://matheusbarone.com",  # Production HTTP
+        "https://matheusbarone.com",  # Production HTTPS
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
